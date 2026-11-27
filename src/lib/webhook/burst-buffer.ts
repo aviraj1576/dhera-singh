@@ -92,9 +92,8 @@ export async function processBurstMessages(
   const bufferIds = buffered.map((b) => b.id);
   await supabaseAdmin.from("message_buffer").delete().in("id", bufferIds);
 
-  console.log(
-    `📦 Burst: ${buffered.length} msgs merged → "${combinedText.slice(0, 100)}" | link:${combinedLink ?? "none"}`
-  );
+  // No message text in logs
+  console.log(`📦 Burst: ${buffered.length} msg(s) merged | link: ${combinedLink ? "yes" : "no"}`);
 
   return { combinedText, combinedLink, buffered: buffered as BufferedMessage[] };
 }

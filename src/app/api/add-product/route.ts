@@ -25,10 +25,20 @@ export async function POST(request: NextRequest) {
     }
 
     // Normalise instagram link to canonical format
+    // and keep its shortcode (reel_code): the bot finds products by shortcode, so /p/ and /reel/ links match
     let cleanLink: string | null = null;
+    let reelCode: string | null = null;
     if (instagram_link?.trim()) {
       const { extractLinkFromMessage } = await import("@/lib/anthropic");
-      cleanLink = extractLinkFromMessage(instagram_link.trim()) ?? instagram_link.trim();
+      const { extractReelCode } = await import("@/lib/webhook/text-rules");
+      cleanLink = extractLinkFromMessage(instagram_link.trim()) ?? null;
+      reelCode = extractReelCode(cleanLink);
+      if (!cleanLink || !reelCode) {
+        return NextResponse.json(
+          { error: "Instagram link must be a post or reel link, like https://www.instagram.com/reel/ABC123/" },
+          { status: 400 }
+        );
+      }
     }
 
     // Normalise purity: trim, validate against metal_prices.karat_label
@@ -50,6 +60,7 @@ export async function POST(request: NextRequest) {
       product_id: product_id.trim(),
       name: name.trim(),
       instagram_link: cleanLink,
+      reel_code: reelCode,
       weight_grams: weight_grams ? Number(weight_grams) : null,
       purity: normPurity,
       making_charges_percent: making_charges_percent ? Number(making_charges_percent) : 0,

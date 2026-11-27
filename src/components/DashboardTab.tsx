@@ -37,6 +37,8 @@ interface DashboardStats {
   recent: Conversation[];
   volumeData: { day: string; queries: number }[];
   metalPrices: { karat_label: string; price_per_gram: number; updated_at: string }[];
+  tokenStatus?: string;
+  botEnabled?: boolean;
 }
 
 interface WindowState {
@@ -289,6 +291,21 @@ export default function DashboardTab() {
 
   return (
     <div className="space-y-12 animate-in">
+
+      {/* ── Alerts ────────────────────────────────────────────────────────── */}
+      {stats?.tokenStatus === "invalid" && (
+        <div role="alert" className="rounded-xl border border-red-300 bg-red-50 px-5 py-4 text-sm text-red-800">
+          <AlertCircle size={16} className="inline mr-2 -mt-0.5" />
+          <strong>Instagram connection broken:</strong> Meta rejected the access token, so the bot cannot reply to
+          anyone. Renew the Page access token in the Meta app and update <code>INSTAGRAM_ACCESS_TOKEN</code> in Vercel.
+        </div>
+      )}
+      {stats?.botEnabled === false && (
+        <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 px-5 py-4 text-sm text-amber-900">
+          <AlertCircle size={16} className="inline mr-2 -mt-0.5" />
+          The bot is switched off (<code>bot_enabled = false</code>): messages are saved but no replies are sent.
+        </div>
+      )}
 
       {/* ── Metric Cards ──────────────────────────────────────────────────── */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">

@@ -28,6 +28,12 @@ export interface NormalisedEvent {
   // Postback-specific
   postbackPayload?: string;
   postbackTitle?: string;
+  // Meta's message ID (DMs and echoes)
+  messageId?: string;
+  // Product link found for a DM (typed link or a shared reel), set during processing
+  resolvedLink?: string;
+  // Echo only: the app that sent the message, when Meta says (absent when typed in the Instagram app)
+  echoAppId?: string;
 }
 
 export interface NormalisedAttachment {
@@ -106,19 +112,26 @@ function normaliseDM(
   const msg = event.message as Record<string, unknown> | undefined;
   if (!msg) return null;
 
-  // Skip echoes (our own messages coming back)
-  if (msg.is_echo) return { kind: "echo", eventId: "", shopAccountId: entryId, senderId: "", text: "", attachments: [], timestamp: Date.now() };
+  // Echo: a message the shop's account sent (by the bot, the dashboard, or a person in the
+  // Instagram app). Never replied to; used to notice when staff take over a chat.
+  // senderId holds the CUSTOMER (the echo's recipient) so per-customer logic keys on them.
+  if (msg.is_echo) {
+    const recipientId = (event.recipient as { id?: string } | undefined)?.id;
+    const mid = msg.mid as string | undefined;
+    if (!recipientId || !mid) return null;
+    const appId = msg.app_id != null ? String(msg.app_id) : undefined;
+    return { kind: "echo", eventId: `ig_echo_${mid}`, shopAccountId: entryId, senderId: recipientId, text: "", attachments: [], timestamp: Date.now(), messageId: mid, echoAppId: appId };
+  }
 
-  // Skip reactions, deleted, unsupported
-  if (msg.reaction || msg.is_deleted || msg.is_unsupported) return null;
+  // Skip reactions, deleted, unsupported, and test messages to our own account
+  if (msg.reaction || msg.is_deleted || msg.is_self) return null;
 
   const sender = event.sender as { id?: string } | undefined;
   const senderId = sender?.id;
   if (!senderId) return null;
 
-  // Skip our own page
-  const pageId = process.env.INSTAGRAM_PAGE_ID;
-  if (pageId && senderId === pageId) return null;
+  // Skip anything sent by the shop's own account
+  if (senderId === entryId) return null;
 
   const mid = (msg.mid as string | undefined) ?? "";
   const text = ((msg.text as string | undefined) ?? "").trim();
@@ -143,6 +156,8 @@ function normaliseDM(
   } else if (quickReplyPayload) {
     kind = "dm_quick_reply";
   }
+  // Content Instagram can't pass on (e.g. some stickers/media): ask them to type instead
+  if (msg.is_unsupported && !text) kind = "dm_attachment";
 
   const eventId = mid ? `ig_dm_${mid}` : `ig_dm_${senderId}_${Date.now()}`;
 
@@ -156,6 +171,7 @@ function normaliseDM(
     storyReply: storyReplyData ? { url: storyReplyData.url ?? "", id: storyReplyData.id ?? "" } : undefined,
     timestamp: Date.now(),
     postbackPayload: quickReplyPayload,
+    messageId: mid || undefined,
   };
 }
 
@@ -209,7 +225,7 @@ export function normaliseEntry(entry: Record<string, unknown>): NormalisedEvent[
       if (norm) events.push(norm);
     } else {
       const norm = normaliseDM(event, entryId);
-      if (norm && norm.kind !== "echo") events.push(norm);
+      if (norm) events.push(norm);
     }
   }
 
@@ -229,15 +245,14 @@ export function normaliseEntry(entry: Record<string, unknown>): NormalisedEvent[
  * Check if event should be ignored (self-filter)
  */
 export function shouldIgnoreEvent(event: NormalisedEvent): boolean {
+  if (event.kind === "echo") return false; // handled separately, never replied to
   const pageId = process.env.INSTAGRAM_PAGE_ID;
   const igAccountId = process.env.INSTAGRAM_ACCOUNT_ID;
 
-  // Ignore our own messages
+  // Ignore the shop's own comments and messages (entry.id is the shop's Instagram account ID)
+  if (event.shopAccountId && event.senderId === event.shopAccountId) return true;
   if (pageId && event.senderId === pageId) return true;
   if (igAccountId && event.senderId === igAccountId) return true;
-
-  // Ignore echoes
-  if (event.kind === "echo") return true;
 
   return false;
 }

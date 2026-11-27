@@ -15,6 +15,7 @@ export async function GET(request: NextRequest) {
       { data: recent },
       { data: volumeRaw },
       { data: metalPrices },
+      { data: flags },
     ] = await Promise.all([
       supabaseAdmin
         .from("conversations")
@@ -50,7 +51,15 @@ export async function GET(request: NextRequest) {
       supabaseAdmin
         .from("metal_prices")
         .select("karat_label, price_per_gram, updated_at"),
+
+      supabaseAdmin
+        .from("admin_config")
+        .select("key, value")
+        .in("key", ["token_status", "bot_enabled"]),
     ]);
+
+    const flag = (key: string) =>
+      (flags ?? []).find((f) => f.key === key)?.value?.replace(/^"|"$/g, "");
 
     const avgLatencyMs =
       latencyRows && latencyRows.length > 0
@@ -78,6 +87,8 @@ export async function GET(request: NextRequest) {
       recent: recent ?? [],
       volumeData,
       metalPrices: metalPrices ?? [],
+      tokenStatus: flag("token_status") ?? "unknown",
+      botEnabled: flag("bot_enabled") !== "false",
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Unknown error";

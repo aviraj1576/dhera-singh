@@ -1,236 +1,204 @@
 // src/lib/webhook/phase4-replies.ts
 import { supabaseAdmin } from "@/lib/supabase";
 
-const MAX_DM_BYTES = 900; // Instagram DM limit ~1000 bytes, leave margin
+export { shouldReplyToComment, shouldSkipComment } from "./text-rules";
 
-/**
- * Build the first DM for a comment — single message with all products
- */
-export async function buildFirstCommentDM(
-  products: any[],
-  senderId: string,
-  isFirstMessageToday: boolean
-): Promise<string> {
-  const showWeight = await getConfigBool("reply_show_weight", true);
-  const showMaking = await getConfigBool("reply_show_making", true);
-  
-  const lines = products.map((p, i) => buildProductLine(p, i + 1, showWeight, showMaking));
-  
-  const footer = "\n\nReply a number for full details. May I know your name and mobile number so our team can call you? 🙏";
-  
-  let header = "Sat Shri Akal Ji 🙏 ";
-  if (isFirstMessageToday) {
-    header += "This is our automated assistant. ";
-  }
-  header += "Here are the designs on this reel:\n\n";
+const MAX_DM_BYTES = 900; // Instagram limits a DM to ~1000 bytes of UTF-8; leave margin
+const RATES_STALE_HOURS = 36;
+const IST = "Asia/Kolkata";
 
-  const message = header + lines.join("\n") + footer;
-  
-  // Truncate if over byte limit
-  return truncateToBytes(message, MAX_DM_BYTES, products.length);
+/** A products row as the bot uses it. Numeric columns arrive from PostgREST as numbers or strings. */
+export interface Product {
+  id: string;
+  product_id?: string;
+  name: string;
+  label?: string | null;
+  purity?: string | null;
+  weight_grams?: number | string | null;
+  calculated_price?: number | string | null;
+  fixed_price?: number | string | null;
+  making_charges_percent?: number | string | null;
+  stone_value?: number | string | null;
+  diamond_value?: number | string | null;
+  polki_value?: number | string | null;
+  description?: string | null;
+  is_combo?: boolean | null;
+  display_order?: number | null;
 }
 
+const encoder = new TextEncoder();
+const bytes = (s: string) => encoder.encode(s).length;
+
+/** A product's selling price: fixed price if set, else the calculated price. Null = price on request. */
+export function productPrice(p: { fixed_price?: unknown; calculated_price?: unknown }): number | null {
+  const fixed = Number(p.fixed_price);
+  if (p.fixed_price != null && fixed > 0) return fixed;
+  const calc = Number(p.calculated_price);
+  if (p.calculated_price != null && calc > 0) return calc;
+  return null;
+}
+
+const rupees = (n: number | string) => `₹${Number(n).toLocaleString("en-IN")}`;
+
 /**
- * Build a single product line
+ * The single private reply to a commenter: every product on the reel, within Instagram's size
+ * limit. Lines that don't fit are replaced by "+N more: reply MORE"; the footer is always kept.
  */
-function buildProductLine(p: any, num: number, showWeight: boolean, showMaking: boolean): string {
-  const parts = [];
-  
-  parts.push(`${num}) ${p.label ?? p.name}`);
-  parts.push(`Purity: ${p.purity}`);
-  
-  if (showWeight && p.weight_grams) {
-    parts.push(`Weight: ${p.weight_grams}g`);
+export async function buildFirstCommentDM(
+  products: Product[],
+  _senderId: string,
+  isFirstMessageToday: boolean,
+  askForContact = true
+): Promise<string> {
+  const showWeight = await getConfigBool("reply_show_weight", true);
+  const showMaking = await getConfigBool("reply_show_making", false);
+  const several = products.length > 1;
+
+  let header = "Sat Shri Akal Ji 🙏 ";
+  if (isFirstMessageToday) header += "This is Dhera Singh Jewellers' automated assistant. ";
+  header += several ? "Here are the designs on this reel:\n\n" : "Here are the details:\n\n";
+
+  const contactAsk = askForContact
+    ? " May I know your name and mobile number so our team can call you? 🙏"
+    : " Any questions, just reply here 🙏";
+  const footer = several ? `\n\nReply a number for full details.${contactAsk}` : `\n\n${contactAsk.trim()}`;
+
+  const lines = products.map((p, i) => buildProductLine(p, several ? i + 1 : null, showWeight, showMaking));
+  const budget = MAX_DM_BYTES - bytes(header) - bytes(footer);
+
+  const shown: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const remaining = lines.length - i - 1;
+    const moreNote = remaining > 0 ? `\n+${remaining} more: reply MORE` : "";
+    const candidate = [...shown, lines[i]].join("\n");
+    if (bytes(candidate + moreNote) > budget && shown.length > 0) break;
+    shown.push(lines[i]);
   }
-  
-  const price = p.calculated_price ? `₹${Number(p.calculated_price).toLocaleString("en-IN")}` : "price on request";
-  parts.push(`Price: ${price}`);
-  
-  if (showMaking && p.making_charges_percent) {
-    parts.push(`Making: ${p.making_charges_percent}%`);
-  }
-  
+  const hidden = lines.length - shown.length;
+  const body = shown.join("\n") + (hidden > 0 ? `\n+${hidden} more: reply MORE` : "");
+
+  return header + body + footer;
+}
+
+/** One product as a single line: "1) Necklace | Purity: 22K | Weight: 30.9g | Price: ₹5,08,604". */
+function buildProductLine(p: Product, num: number | null, showWeight: boolean, showMaking: boolean): string {
+  const parts: string[] = [];
+  const label = p.label || p.name;
+  parts.push(num != null ? `${num}) ${label}` : label);
+  if (p.purity) parts.push(`Purity: ${p.purity}`);
+  if (showWeight && p.weight_grams) parts.push(`Weight: ${Number(p.weight_grams)}g`);
+
+  const price = productPrice(p);
+  parts.push(`Price: ${price != null ? rupees(price) : "price on request"}`);
+  if (p.is_combo) parts.push("(full set)");
+  if (showMaking && Number(p.making_charges_percent) > 0) parts.push(`Making: ${Number(p.making_charges_percent)}%`);
+
   return parts.join(" | ");
 }
 
-/**
- * Build detailed product reply for DM follow-up
- */
-export function buildProductDetailReply(p: any, showWeight: boolean, showMaking: boolean): string {
+/** Full details of one product, for a DM follow-up ("2", "details"). */
+export function buildProductDetailReply(p: Product, showWeight: boolean, showMaking: boolean): string {
+  const price = productPrice(p);
   const lines = [
-    `📦 ${p.label ?? p.name}`,
-    `✨ Purity: ${p.purity}`,
+    `📦 ${p.label || p.name}`,
+    p.purity ? `✨ Purity: ${p.purity}` : "✨ Purity: on request",
   ];
-  
-  if (showWeight) {
-    lines.push(p.weight_grams ? `⚖️ Weight: ${p.weight_grams}g` : "⚖️ Weight: on request");
-  }
-  
-  lines.push(
-    p.calculated_price 
-      ? `💰 Price: ₹${Number(p.calculated_price).toLocaleString("en-IN")}` 
-      : "💰 Price: on request"
-  );
-  
-  if (p.description) lines.push(`📝 ${p.description.slice(0, 200)}`);
-  if (showMaking && p.making_charges_percent) lines.push(`🔨 Making: ${p.making_charges_percent}%`);
-  if (p.stone_value) lines.push(`💎 Stone: ₹${Number(p.stone_value).toLocaleString("en-IN")}`);
-  if (p.diamond_value) lines.push(`💍 Diamond: ₹${Number(p.diamond_value).toLocaleString("en-IN")}`);
-  if (p.polki_value) lines.push(`✨ Polki: ₹${Number(p.polki_value).toLocaleString("en-IN")}`);
-  
-  if (p.is_combo) {
-    lines.unshift("💎 COMBO SET PRICE");
-  }
-  
+  if (showWeight) lines.push(p.weight_grams ? `⚖️ Weight: ${Number(p.weight_grams)}g` : "⚖️ Weight: on request");
+  lines.push(price != null ? `💰 Price: ${rupees(price)}` : "💰 Price: on request");
+  if (p.description) lines.push(`📝 ${String(p.description).slice(0, 200)}`);
+  if (showMaking && Number(p.making_charges_percent) > 0) lines.push(`🔨 Making: ${Number(p.making_charges_percent)}%`);
+  if (Number(p.stone_value) > 0) lines.push(`💎 Stone: ${rupees(Number(p.stone_value))}`);
+  if (Number(p.diamond_value) > 0) lines.push(`💍 Diamond: ${rupees(Number(p.diamond_value))}`);
+  if (Number(p.polki_value) > 0) lines.push(`✨ Polki: ${rupees(Number(p.polki_value))}`);
+  if (p.is_combo) lines.unshift("💎 COMBO SET PRICE");
   return lines.join("\n");
 }
 
-/**
- * Build compact list for "all" or pagination
- */
-export function buildCompactList(products: any[], startNum: number, showWeight: boolean, showMaking: boolean): string {
-  return products
-    .map((p, i) => buildProductLine(p, startNum + i, showWeight, showMaking))
-    .join("\n");
-}
-
-/**
- * Truncate message to byte limit (UTF-8)
- */
-function truncateToBytes(text: string, maxBytes: number, totalProducts: number): string {
-  const encoder = new TextEncoder();
-  const bytes = encoder.encode(text);
-  
-  if (bytes.length <= maxBytes) return text;
-  
-  // Find last complete line that fits
-  let truncated = "";
-  for (const line of text.split("\n")) {
-    const testBytes = encoder.encode(truncated + (truncated ? "\n" : "") + line);
-    if (testBytes.length > maxBytes) break;
-    truncated += (truncated ? "\n" : "") + line;
-  }
-  
-  // Add truncation indicator
-  const shownLines = truncated.split("\n").length;
-  const remaining = totalProducts - shownLines;
-  if (remaining > 0) {
-    truncated += `\n+${remaining} more: reply MORE`;
-  }
-  
-  return truncated;
+/** Compact list for "all" or a page of "more". */
+export function buildCompactList(products: Product[], startNum: number, showWeight: boolean, showMaking: boolean): string {
+  return products.map((p, i) => buildProductLine(p, startNum + i, showWeight, showMaking)).join("\n");
 }
 
 async function getConfigBool(key: string, defaultVal: boolean): Promise<boolean> {
   try {
-    const { data } = await supabaseAdmin
-      .from("admin_config")
-      .select("value")
-      .eq("key", key)
-      .maybeSingle();
-    
+    const { data } = await supabaseAdmin.from("admin_config").select("value").eq("key", key).maybeSingle();
     if (!data?.value) return defaultVal;
-    return JSON.parse(data.value);
+    return String(data.value).replace(/^"|"$/g, "") === "true";
   } catch {
     return defaultVal;
   }
 }
 
 /**
- * Check if comment should trigger a reply (intent-based gating)
- */
-export function shouldReplyToComment(text: string, mode: "all" | "intent"): boolean {
-  if (mode === "all") return true;
-  
-  // Question-like patterns
-  const questionPatterns = [
-    /\b(price|pp|kimat|rate|kitna|how much|bhaav|cost|daam|mull|bhav|dam|amount|paisa|rupee|₹)\b/,
-    /\b(weight|wajan|vajan|gram|gm|kitna gram)\b/,
-    /\b(purity|karat|carat|18k|22k|24k|14k|16k|kitna sona|hallmark)\b/,
-    /\b(details|sab kuch|full details|poori|poora|sab batao|puri jankari)\b/,
-    /\?$/,
-    /^(what|how|why|when|where|who|which)\b/i,
-  ];
-  
-  return questionPatterns.some(p => p.test(text));
-}
-
-/**
- * Check 24h cooldown for comment replies
+ * Has this commenter already had the automatic DM for this reel in the last 24 hours?
+ * Keyed on the comment's sender ID (the same ID the comment rows are stored under).
  */
 export async function checkCommentCooldown(senderId: string, reelCode: string): Promise<boolean> {
   try {
     const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const { data } = await supabaseAdmin
-      .from("reel_context")
+    const { data, error } = await supabaseAdmin
+      .from("conversations")
       .select("id")
-      .eq("platform", "instagram")
+      .eq("platform", "instagram_comment")
       .eq("sender_id", senderId)
-      .eq("reel_code", reelCode)
-      .gte("shown_at", cutoff)
-      .maybeSingle();
-    
-    return !!data; // true = already replied in last 24h
+      .eq("status", "ai_answered")
+      .ilike("instagram_post_link", `%${reelCode}%`)
+      .gte("created_at", cutoff)
+      .limit(1);
+    if (error) {
+      console.error("Comment cooldown check failed:", error.message);
+      return false;
+    }
+    return (data?.length ?? 0) > 0;
   } catch {
     return false;
   }
 }
 
-/**
- * Skip emoji-only or bot's own comments
- */
-export function shouldSkipComment(text: string): boolean {
-  const trimmed = text.trim();
-  
-  // Emoji only (no letters/digits)
-  if (/^[\s\p{Emoji}\p{Extended_Pictographic}]+$/u.test(trimmed)) return true;
-  
-  // Very short non-question
-  if (trimmed.length < 3 && !trimmed.includes("?")) return true;
-  
-  return false;
-}
-
-/**
- * Build gold rate reply from metal_prices
- */
+/** Gold rates from metal_prices (24K, 22K, 18K) with the update time in IST. */
 export async function buildGoldRateReply(): Promise<string> {
   const { data } = await supabaseAdmin
     .from("metal_prices")
     .select("karat_label, price_per_gram, updated_at")
-    .in("karat_label", ["24K", "22K", "18K"])
-    .order("karat_label", { ascending: false });
+    .in("karat_label", ["24K", "22K", "18K"]);
 
-  if (!data?.length) return "Gold rates not available. Our team will confirm.";
+  if (!data?.length) return "Sat Shri Akal Ji 🙏 Our team will share today's gold rate with you shortly.";
 
-  const lines = data.map((r) => `${r.karat_label}: ₹${r.price_per_gram.toLocaleString("en-IN")}/gm`);
-  const updated = data[0]?.updated_at ? new Date(data[0].updated_at).toLocaleString("en-IN") : "recently";
-  
+  const order = ["24K", "22K", "18K"];
+  const rows = [...data].sort((a, b) => order.indexOf(a.karat_label) - order.indexOf(b.karat_label));
+  const lines = rows.map((r) => `${r.karat_label}: ${rupees(Number(r.price_per_gram))}/gm`);
+
+  const latest = Math.max(...rows.map((r) => new Date(r.updated_at).getTime()).filter(Number.isFinite));
+  const updated = Number.isFinite(latest)
+    ? new Date(latest).toLocaleString("en-IN", { timeZone: IST, day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit" })
+    : "recently";
+  const stale = Number.isFinite(latest) && Date.now() - latest > RATES_STALE_HOURS * 60 * 60 * 1000;
+
   return [
-    "Sat Shri Akal Ji 🙏 Today's gold rates (updated " + updated + "):",
+    `Sat Shri Akal Ji 🙏 Gold rates (updated ${updated} IST):`,
     ...lines,
+    ...(stale ? ["", "Rates change daily — our team will confirm today's rate."] : []),
     "",
-    "Send the reel link or comment under a reel for a design's price."
+    "Send the reel link or comment under a reel for a design's price.",
   ].join("\n");
 }
 
-/**
- * Build store info reply from company_info
- */
+/** Shop address, hours and phone from company_info. */
 export async function buildStoreInfoReply(): Promise<string> {
   const { data } = await supabaseAdmin
     .from("company_info")
     .select("info_key, info_value")
-    .or("info_key.eq.address,info_key.eq.hours,info_key.eq.contact");
+    .in("info_key", ["address", "working_hours", "hours", "phone"]);
 
   const info: Record<string, string> = {};
-  data?.forEach((r) => {
-    const key = r.info_key.replace("context_", "");
-    info[key] = r.info_value;
-  });
+  data?.forEach((r) => { info[r.info_key] = r.info_value; });
 
-  const address = info.address ?? "Adalat Bazaar, near AC Market, Patiala";
-  const hours = info.hours ?? "10:00 AM to 9:00 PM";
-
-  return `Sat Shri Akal Ji 🙏\n📍 ${address}\n🕐 ${hours}\n\nReply with any questions!`;
+  const address = info.address;
+  const hours = info.working_hours ?? info.hours;
+  const lines = ["Sat Shri Akal Ji 🙏"];
+  lines.push(address ? `📍 ${address}` : "📍 Our team will share the address shortly.");
+  if (hours) lines.push(`🕐 ${hours}`);
+  if (info.phone) lines.push(`📞 ${info.phone}`);
+  lines.push("", "Reply with any questions!");
+  return lines.join("\n");
 }

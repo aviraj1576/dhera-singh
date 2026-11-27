@@ -17,6 +17,14 @@ export async function GET(request: NextRequest) {
     const dateTo = searchParams.get("dateTo") ?? "";
     const exportCsv = searchParams.get("export") === "true";
 
+    // The CSV holds every customer's name and phone: admins only, and every export is logged
+    if (exportCsv) {
+      if (authResult.role !== "admin") {
+        return NextResponse.json({ error: "Only admins can export leads" }, { status: 403 });
+      }
+      console.log(`📤 Leads CSV export by staff ${authResult.id}`);
+    }
+
     let query = supabaseAdmin
       .from("leads")
       .select(`
@@ -46,9 +54,11 @@ export async function GET(request: NextRequest) {
       .order("last_seen_at", { ascending: false });
 
     // Apply filters
-    if (search) {
+    // Characters that would break PostgREST's or() filter syntax are dropped from the search text
+    const safeSearch = search.replace(/[,()*%\\:"]/g, " ").trim().slice(0, 100);
+    if (safeSearch) {
       query = query.or(
-        `name.ilike.%${search}%,username.ilike.%${search}%,instagram_name.ilike.%${search}%,phone_e164.ilike.%${search}%,platform_user_id.ilike.%${search}%`
+        `name.ilike.%${safeSearch}%,username.ilike.%${safeSearch}%,instagram_name.ilike.%${safeSearch}%,phone_e164.ilike.%${safeSearch}%,platform_user_id.ilike.%${safeSearch}%`
       );
     }
     if (needsHuman) {
@@ -133,7 +143,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ leads });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
+    const message = err instanceof Error ? err.message : (err as { message?: string })?.message ?? "Unknown error";
     console.error("Leads API error:", message);
     return NextResponse.json({ error: message }, { status: 500 });
   }

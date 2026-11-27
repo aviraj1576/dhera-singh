@@ -1,158 +1,352 @@
 // src/lib/webhook/bot-logic.ts
+// What the bot does with each normalised Instagram event (comment, DM, ice-breaker tap, echo).
 import { supabaseAdmin } from "@/lib/supabase";
-import {
-  sendDM,
-  sendPrivateReply,
-  replyToComment,
-  resolveMediaPermalink,
-  checkTokenHealth,
-  passThreadControl,
-  getUserProfile,
-} from "./graph-client";
-import { NormalisedEvent, EventKind, shouldIgnoreEvent } from "./event-normaliser";
+import { sendDM, sendPrivateReply, replyToComment, resolveMediaPermalink } from "./graph-client";
+import { NormalisedEvent, shouldIgnoreEvent } from "./event-normaliser";
 import { checkAndMarkProcessed, checkRateLimit } from "./dedupe";
-import { runJewelleryAgent, extractLinkFromMessage, detectIntent, detectAllIntents } from "@/lib/anthropic";
+import { runJewelleryAgent, extractLinkFromMessage, detectAllIntents, normaliseLink, type Intent } from "@/lib/anthropic";
 import { saveConversation } from "./conversation-helpers";
-import { getReelContext, setReelContext, clearReelContext } from "./reel-context";
+import { getReelContext, setReelContext } from "./reel-context";
 import { insertBurstMessage, processBurstMessages } from "./burst-buffer";
 import { getConversationHistory, formatHistoryForClaude } from "./conversation-history";
 import { detectLanguage, getLanguagePrompt } from "./language";
-import { storeOutboundMessage, isHumanReply, pauseBotForSender, isBotPaused, isBotEnabled } from "./outbound-messages";
-import { 
-  buildFirstCommentDM, 
-  shouldReplyToComment, 
-  checkCommentCooldown, 
+import { storeOutboundMessage, pauseBotForSender, isBotPaused, isBotEnabled } from "./outbound-messages";
+import {
+  buildFirstCommentDM,
+  shouldReplyToComment,
+  checkCommentCooldown,
   shouldSkipComment,
   buildProductDetailReply,
   buildCompactList,
   buildGoldRateReply,
-  buildStoreInfoReply
+  buildStoreInfoReply,
+  productPrice,
+  type Product,
 } from "./phase4-replies";
-import { 
-  upsertLead, 
-  handleNameCapture, 
-  handlePhoneCapture, 
+import {
+  upsertLead,
+  getLead,
+  canAskForContact,
+  startContactCapture,
+  capturePhone,
+  handleCaptureStage,
   redactPhone,
   recordLeadInterest,
   markLeadInterestSelected,
   processControlKeywords,
   executeDelete,
-  executeStop
+  executeStop,
 } from "./lead-capture";
+import { parseProductSelection, extractReelCode, type ProductSelection } from "./text-rules";
+import { loadIceBreakerQuestions } from "./ice-breakers-store";
+import { DEFAULT_ICE_BREAKER_QUESTIONS } from "./ice-breakers";
 
-const PAGE_ID = process.env.INSTAGRAM_PAGE_ID!;
+const PLATFORM = "instagram";
+
+// Backup guard: the shop's own comments are already dropped by account ID (shouldIgnoreEvent).
 const BOT_COMMENT_SIGNATURES = [
   "sat shri akal ji",
   "please check your dm",
   "check your dm for the details",
+  "details sent to your dm",
 ];
 
 const COMMENT_RATE_LIMIT = 8;
 const DM_RATE_LIMIT = 20;
 const RATE_WINDOW_MS = 5 * 60 * 1000;
+const PAUSE_HOURS = 12;
+const DISCLOSURE = "🤖 Dhera Singh Jewellers' automated assistant\n";
 
-/**
- * Get config value from admin_config
- */
+const R = {
+  publicCommentReply: "Sat Shri Akal Ji 🙏 Details sent to your DM. Please also check Message Requests.",
+  attachment:
+    "Sat Shri Akal Ji 🙏 We can't open photos, videos or voice notes here. Please type your question, or send the reel link (or comment under the reel) and we'll send the details right away.",
+  storyMention:
+    "Thank you so much for the mention ji 🙏💛 For any design's price, send us the reel link or comment under the reel.",
+  shareNotFound:
+    "Sat Shri Akal Ji 🙏 We couldn't open that post here. Please send the reel link (Share → Copy link) or comment under the reel, and we'll send the details.",
+  productNotFound: "Sat Shri Akal Ji 🙏 Our team will check this piece and get back to you shortly!",
+  noReelContext: "Please send the reel link or comment under the reel first, ji 🙏",
+  reelPrice: "Send the reel link or comment 'price' under the reel for a design's price! 🙏",
+  callbackKnown: "Sure ji 🙏 Our team will call you shortly.",
+  unknownPostback: "Thanks for reaching out! Our team will assist you shortly. 🙏",
+} as const;
+
+const PRODUCT_INTENTS: Intent[] = ["price", "weight", "purity", "details"];
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Config
+// ─────────────────────────────────────────────────────────────────────────────
+
 async function getConfig(key: string, defaultVal: string): Promise<string> {
   try {
-    const { data } = await supabaseAdmin
-      .from("admin_config")
-      .select("value")
-      .eq("key", key)
-      .maybeSingle();
+    const { data } = await supabaseAdmin.from("admin_config").select("value").eq("key", key).maybeSingle();
     return data?.value?.replace(/^"|"$/g, "") ?? defaultVal;
   } catch {
     return defaultVal;
   }
 }
 
-/**
- * Get config boolean
- */
 async function getConfigBool(key: string, defaultVal: boolean): Promise<boolean> {
-  const val = await getConfig(key, String(defaultVal));
-  return val === "true";
+  return (await getConfig(key, String(defaultVal))) === "true";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Sending
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** True if the bot hasn't messaged this customer in the last 24 hours. */
+async function isFirstBotMessageToday(recipientId: string): Promise<boolean> {
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const { data, error } = await supabaseAdmin
+    .from("outbound_messages")
+    .select("message_id")
+    .eq("recipient_id", recipientId)
+    .in("kind", ["bot", "private_reply"])
+    .gte("created_at", cutoff)
+    .limit(1);
+  if (error) return false;
+  return !data?.length;
 }
 
 /**
- * Main event processor
+ * Send a bot DM and record its message ID (so its echo isn't mistaken for staff typing).
+ * `disclose` prefixes the automated-assistant line on the first bot message in 24 hours.
  */
-export async function processNormalisedEvent(event: NormalisedEvent): Promise<void> {
-  // Global kill switch
-  if (!(await isBotEnabled())) {
-    console.log("🤖 Bot disabled globally — storing event only");
-    await saveConversation({
-      platform: event.kind.startsWith("dm_") ? "instagram_dm" : "instagram_comment",
-      sender_id: event.senderId,
-      post_link: null,
-      human_message: event.text || `[${event.kind}]`,
-      ai_response: null,
-      status: "stored_bot_disabled",
-      latency: 0,
+async function sendBotDM(recipientId: string, text: string, opts: { disclose?: boolean } = {}): Promise<{ ok: boolean; text: string; messageId?: string }> {
+  const finalText = opts.disclose && (await isFirstBotMessageToday(recipientId)) ? DISCLOSURE + text : text;
+  const res = await sendDM(recipientId, finalText);
+  if (res.error) {
+    console.error(`❌ DM send failed (code ${res.error.code}${res.error.subcode ? `/${res.error.subcode}` : ""}): ${res.error.message}`);
+    return { ok: false, text: finalText };
+  }
+  if (res.data?.message_id) {
+    await storeOutboundMessage({
+      message_id: res.data.message_id,
+      platform: PLATFORM,
+      recipient_id: recipientId,
+      kind: "bot",
+      created_at: new Date().toISOString(),
     });
+  }
+  return { ok: true, text: finalText, messageId: res.data?.message_id };
+}
+
+/** Send a reply and log the exchange (customer text is always stored phone-redacted). */
+async function replyAndLog(
+  event: NormalisedEvent,
+  reply: string,
+  opts: { status?: string; context?: string; postLink?: string | null; disclose?: boolean } = {}
+): Promise<boolean> {
+  const sent = await sendBotDM(event.senderId, reply, { disclose: opts.disclose ?? true });
+  await saveConversation({
+    platform: "instagram_dm",
+    sender_id: event.senderId,
+    post_link: opts.postLink ?? null,
+    human_message: redactPhone(event.text) || `[${event.kind}]`,
+    ai_response: sent.text,
+    status: sent.ok ? opts.status ?? "ai_answered" : "send_failed",
+    latency: 0,
+    message_id: sent.messageId,
+    context: opts.context ?? event.kind,
+  });
+  return sent.ok;
+}
+
+/** Ask for name / number after a helpful answer, within the ask limits. */
+async function maybeAskForContact(senderId: string): Promise<void> {
+  const question = await startContactCapture(PLATFORM, senderId);
+  if (!question) return;
+  await sleep(1500);
+  await sendBotDM(senderId, question);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Products
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** All available products for a reel/post link (by shortcode, so /p/ and /reel/ links match). */
+async function getProductsForLink(link: string): Promise<Product[]> {
+  const code = extractReelCode(link);
+  if (code) {
+    const { data, error } = await supabaseAdmin
+      .from("products")
+      .select("*")
+      .eq("reel_code", code)
+      .eq("is_available", true)
+      .order("display_order", { ascending: true })
+      .order("created_at", { ascending: true });
+    if (error) console.error("Products by reel code error:", error.message);
+    if (data?.length) return data as Product[];
+  }
+
+  // Fallback for rows saved before reel_code existed
+  const variants = normaliseLink(link);
+  if (!variants.length) return [];
+  const { data, error } = await supabaseAdmin
+    .from("products")
+    .select("*")
+    .in("instagram_link", variants)
+    .eq("is_available", true)
+    .order("display_order", { ascending: true })
+    .order("created_at", { ascending: true });
+  if (error) console.error("Products by link error:", error.message);
+  return (data ?? []) as Product[];
+}
+
+async function setNeedsHuman(senderId: string): Promise<void> {
+  const { error } = await supabaseAdmin
+    .from("leads")
+    .update({ needs_human: true })
+    .eq("platform", PLATFORM)
+    .eq("platform_user_id", senderId);
+  if (error) console.error("Flag needs_human error:", error.message);
+}
+
+async function recordInterests(senderId: string, reelCode: string, products: Product[], source: string): Promise<void> {
+  const lead = await getLead(PLATFORM, senderId);
+  if (!lead) return;
+  for (const p of products) await recordLeadInterest(lead.id, reelCode, p.id, source);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ice breakers: one reply per tap, whichever events Meta sends for it
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Claim the reply for an ice-breaker tap. One tap can arrive as a postback AND as a message with
+ * the question text; only the first event in a ~30-60 second window gets a reply.
+ */
+async function acquireTapLock(senderId: string, payload: string): Promise<boolean> {
+  const bucket = Math.floor(Date.now() / 30_000);
+  const { data: previous } = await supabaseAdmin
+    .from("processed_events")
+    .select("event_id")
+    .eq("event_id", `tap_${senderId}_${payload}_${bucket - 1}`)
+    .limit(1);
+  if (previous?.length) return false;
+  return !(await checkAndMarkProcessed(`tap_${senderId}_${payload}_${bucket}`));
+}
+
+/** If a DM's text is exactly an ice-breaker question, return that ice breaker's payload. */
+async function matchIceBreakerText(text: string): Promise<string | null> {
+  const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+  const t = norm(text);
+  if (!t) return null;
+  let saved = DEFAULT_ICE_BREAKER_QUESTIONS;
+  try {
+    saved = (await loadIceBreakerQuestions()).questions;
+  } catch {
+    // fall back to the defaults
+  }
+  const match = [...saved, ...DEFAULT_ICE_BREAKER_QUESTIONS].find((q) => norm(q.question) === t);
+  return match?.payload ?? null;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Entry point
+// ─────────────────────────────────────────────────────────────────────────────
+
+function entryPointFor(kind: NormalisedEvent["kind"]): string {
+  if (kind === "dm_story_reply") return "story_reply";
+  if (kind === "dm_story_mention") return "story_mention";
+  if (kind === "dm_share") return "share";
+  return "dm";
+}
+
+export async function processNormalisedEvent(event: NormalisedEvent): Promise<void> {
+  // Echoes: something the shop's account sent. Never replied to.
+  if (event.kind === "echo") {
+    if (await checkAndMarkProcessed(event.eventId)) return;
+    await handleEcho(event);
     return;
   }
 
-  // Self-filter
   if (shouldIgnoreEvent(event)) {
-    console.log(`⏭️ Ignoring event ${event.eventId}: self-filter`);
+    console.log(`⏭️ Ignoring ${event.kind} ${event.eventId}: sent by the shop's own account`);
     return;
   }
 
-  // Deduplication
   if (await checkAndMarkProcessed(event.eventId)) {
     console.log(`⏭️ Duplicate event: ${event.eventId}`);
     return;
   }
 
-  // Rate limiting
   const isComment = event.kind === "comment";
-  const rateLimit = isComment ? COMMENT_RATE_LIMIT : DM_RATE_LIMIT;
-  if (await checkRateLimit(event.senderId, isComment ? "comment" : "dm", rateLimit, RATE_WINDOW_MS)) {
-    return;
-  }
+  const platformLabel = isComment ? "instagram_comment" : "instagram_dm";
 
-  // Check if bot is paused for this sender
-  if (await isBotPaused(event.senderId, "instagram")) {
-    console.log(`⏸️ Bot paused for ${event.senderId} — storing only`);
+  // Global kill switch: store, send nothing
+  if (!(await isBotEnabled())) {
+    console.log("🤖 Bot disabled globally — storing event only");
     await saveConversation({
-      platform: "instagram_dm",
+      platform: platformLabel,
       sender_id: event.senderId,
       post_link: null,
-      human_message: event.text || `[${event.kind}]`,
+      human_message: redactPhone(event.text) || `[${event.kind}]`,
       ai_response: null,
-      status: "stored_bot_paused",
+      status: "stored_bot_disabled",
       latency: 0,
+      context: event.kind,
     });
     return;
   }
 
-  console.log(`📥 Processing ${event.kind} from ${event.senderId} (${event.eventId})`);
+  if (await checkRateLimit(event.senderId, isComment ? "comment" : "dm", isComment ? COMMENT_RATE_LIMIT : DM_RATE_LIMIT, RATE_WINDOW_MS)) {
+    return;
+  }
+
+  // Staff have this conversation: store only (DELETE still works)
+  if (!isComment && (await isBotPaused(event.senderId, PLATFORM))) {
+    await upsertLead(PLATFORM, event.senderId, { entryPoint: entryPointFor(event.kind), lastUserMessageAt: new Date() });
+    if (processControlKeywords(event.text).isDelete) {
+      const reply = await executeDelete(event.senderId, PLATFORM);
+      await sendBotDM(event.senderId, reply);
+      return;
+    }
+    console.log(`⏸️ Bot paused for this customer — storing only (${event.eventId})`);
+    await saveConversation({
+      platform: platformLabel,
+      sender_id: event.senderId,
+      post_link: null,
+      human_message: redactPhone(event.text) || `[${event.kind}]`,
+      ai_response: null,
+      status: "stored_bot_paused",
+      latency: 0,
+      context: event.kind,
+    });
+    return;
+  }
+
+  console.log(`📥 Processing ${event.kind} (${event.eventId})`);
 
   try {
-    // Handle burst buffering for DMs
+    // Merge rapid DMs (within ~3 s) into one reply. Shared reels are resolved first so the link survives the merge.
     if (event.kind.startsWith("dm_") && event.kind !== "dm_quick_reply") {
+      if (event.kind === "dm_share") event.resolvedLink = (await resolveSharedLink(event)) ?? undefined;
       const insertedId = await insertBurstMessage(
         event.senderId,
         "instagram_dm",
         event.text || `[${event.kind}]`,
-        extractLinkFromMessage(event.text) ?? null
+        event.resolvedLink ?? extractLinkFromMessage(event.text) ?? null
       );
-
       if (insertedId) {
-        const burstResult = await processBurstMessages(event.senderId, "instagram_dm", insertedId);
-        if (!burstResult) return; // Not first in burst or already processed
-        
-        // Update event with merged content
-        event.text = burstResult.combinedText;
-        // Note: link handling would need adjustment for burst
+        const burst = await processBurstMessages(event.senderId, "instagram_dm", insertedId);
+        if (!burst) return; // a later message in the burst is handled by the first one
+        event.text = burst.combinedText;
+        if (burst.combinedLink) event.resolvedLink = burst.combinedLink;
+        // An image/share followed by typed text: answer the text
+        if (event.text && (event.kind === "dm_attachment" || event.kind === "dm_share")) event.kind = "dm_text";
       }
     }
 
     switch (event.kind) {
       case "comment":
         await handleComment(event);
+        break;
+      case "postback":
+        await handlePostback(event);
         break;
       case "dm_text":
       case "dm_story_reply":
@@ -162,527 +356,356 @@ export async function processNormalisedEvent(event: NormalisedEvent): Promise<vo
       case "dm_quick_reply":
         await handleDM(event);
         break;
-      case "postback":
-        await handlePostback(event);
-        break;
-      case "echo":
-        await handleEcho(event);
-        break;
       default:
         console.log(`⏭️ Unhandled event kind: ${event.kind}`);
     }
   } catch (err) {
-    console.error(`❌ Error processing ${event.kind}:`, err);
+    console.error(`❌ Error processing ${event.kind} ${event.eventId}:`, err instanceof Error ? err.message : err);
     await saveConversation({
-      platform: "instagram_dm",
+      platform: platformLabel,
       sender_id: event.senderId,
       post_link: null,
-      human_message: event.text || `[${event.kind}]`,
+      human_message: redactPhone(event.text) || `[${event.kind}]`,
       ai_response: null,
       status: "human_needed",
       latency: 0,
+      context: event.kind,
       error_info: err instanceof Error ? err.message : "Unknown error",
     });
   }
 }
 
-/**
- * Handle Instagram comment
- */
+// ─────────────────────────────────────────────────────────────────────────────
+// Comments
+// ─────────────────────────────────────────────────────────────────────────────
+
 async function handleComment(event: NormalisedEvent): Promise<void> {
-  // Check if our own bot comment
   const lowerText = event.text.toLowerCase();
   if (BOT_COMMENT_SIGNATURES.some((sig) => lowerText.includes(sig))) {
     console.log("⏭️ Bot's own comment — ignoring");
     return;
   }
 
-  // Resolve post link from media ID
-  let postLink: string | null = null;
-  if (event.mediaId) {
-    postLink = await resolveMediaPermalink(event.mediaId);
-  }
+  const save = (status: string, extra: { postLink?: string | null; aiResponse?: string | null; messageId?: string; errorInfo?: string } = {}) =>
+    saveConversation({
+      platform: "instagram_comment",
+      sender_id: event.senderId,
+      post_link: extra.postLink ?? null,
+      human_message: redactPhone(event.text),
+      ai_response: extra.aiResponse ?? null,
+      status,
+      latency: Date.now() - event.timestamp,
+      message_id: extra.messageId,
+      context: "comment",
+      error_info: extra.errorInfo,
+    });
 
+  const postLink = event.mediaId ? await resolveMediaPermalink(event.mediaId) : null;
   if (!postLink) {
     console.log("⏭️ Could not resolve post link");
-    await saveConversation({
-      platform: "instagram_comment",
-      sender_id: event.senderId,
-      post_link: null,
-      human_message: event.text,
-      ai_response: null,
-      status: "human_needed",
-      latency: 0,
-    });
+    await save("human_needed", { errorInfo: "Could not resolve the post link" });
     return;
   }
 
-  // Check if product exists for this link
-  const productExists = await checkProductExists(postLink);
-  if (!productExists) {
-    console.log("⏭️ Post not in DB — saving as human_needed");
-    await saveConversation({
-      platform: "instagram_comment",
-      sender_id: event.senderId,
-      post_link: postLink,
-      human_message: event.text,
-      ai_response: null,
-      status: "human_needed",
-      latency: 0,
-    });
-    return;
-  }
-
-  // Get products for this reel
-  const products = await getProductsByLink(postLink);
+  const products = await getProductsForLink(postLink);
   if (!products.length) {
-    console.log("⏭️ No products found for reel");
+    console.log("⏭️ No products for this reel — saving as human_needed");
+    await save("human_needed", { postLink, errorInfo: "No products added for this reel" });
     return;
   }
 
-  // Upsert lead on comment
-  await upsertLead("instagram", event.senderId, {
+  const reelCode = extractReelCode(postLink) ?? "";
+  await upsertLead(PLATFORM, event.senderId, {
     username: event.commentUsername,
     entryPoint: "comment_reel",
-    sourceReelCode: extractReelCode(postLink) ?? undefined,
+    sourceReelCode: reelCode || undefined,
     lastUserMessageAt: new Date(),
   });
 
-  // Record lead interests for all products shown
-  const { data: lead } = await supabaseAdmin
-    .from("leads")
-    .select("id")
-    .eq("platform", "instagram")
-    .eq("platform_user_id", event.senderId)
-    .maybeSingle();
-  
-  if (lead) {
-    for (const product of products) {
-      await recordLeadInterest(lead.id, extractReelCode(postLink) ?? "", product.id, "comment_reply");
-    }
-  }
-
-  // Phase 4: Gating checks
   const commentMode = (await getConfig("comment_reply_mode", "intent")) as "all" | "intent";
-  if (!shouldReplyToComment(event.text, commentMode)) {
-    console.log("⏭️ Comment doesn't match intent filter — skipping");
-    await saveConversation({
-      platform: "instagram_comment",
-      sender_id: event.senderId,
-      post_link: postLink,
-      human_message: event.text,
-      ai_response: null,
-      status: "skipped_intent",
-      latency: 0,
-    });
+  if (shouldSkipComment(event.text) || !shouldReplyToComment(event.text, commentMode)) {
+    console.log("⏭️ Comment doesn't look like a question — skipping");
+    await save("skipped_intent", { postLink });
     return;
   }
 
-  if (shouldSkipComment(event.text)) {
-    console.log("⏭️ Emoji-only or short comment — skipping");
+  if (reelCode && (await checkCommentCooldown(event.senderId, reelCode))) {
+    console.log("⏭️ Already replied to this person on this reel in the last 24h");
+    await save("skipped_cooldown", { postLink });
     return;
   }
 
-  // Check 24h cooldown
-  const reelCode = extractReelCode(postLink);
-  if (reelCode && await checkCommentCooldown(event.senderId, reelCode)) {
-    console.log("⏭️ 24h cooldown active for this sender/reel");
-    return;
-  }
-
-  // Build first DM with all products (Phase 4: single message, weight + making shown)
-  const dmMessage = await buildFirstCommentDM(products, event.senderId, true);
-
-  // Send private reply FIRST
+  // One private reply per comment (Meta allows only one), listing every product on the reel
+  const askContact = canAskForContact(await getLead(PLATFORM, event.senderId));
+  const dmMessage = await buildFirstCommentDM(products, event.senderId, true, askContact);
   const commentId = event.eventId.replace("ig_comment_", "");
   const privateRes = await sendPrivateReply(commentId, dmMessage);
-  
+
   if (privateRes.error) {
-    console.error("❌ Private reply failed:", privateRes.error);
-    await saveConversation({
-      platform: "instagram_comment",
-      sender_id: event.senderId,
-      post_link: postLink,
-      human_message: event.text,
-      ai_response: null,
-      status: "send_failed",
-      latency: 0,
-      error_info: privateRes.error.message,
-    });
+    // No "check your DM" when there is no DM
+    console.error(`❌ Private reply failed (code ${privateRes.error.code}): ${privateRes.error.message}`);
+    await save("send_failed", { postLink, errorInfo: `${privateRes.error.code}: ${privateRes.error.message}` });
     return;
   }
 
-  // Store outbound message for human reply detection
+  // The customer's messaging ID (IGSID); follow-up DMs arrive from this ID
+  const recipientId = privateRes.data?.recipient_id ?? event.senderId;
   if (privateRes.data?.message_id) {
     await storeOutboundMessage({
       message_id: privateRes.data.message_id,
-      platform: "instagram",
-      recipient_id: privateRes.data.recipient_id ?? event.senderId,
+      platform: PLATFORM,
+      recipient_id: recipientId,
       kind: "private_reply",
       created_at: new Date().toISOString(),
     });
   }
-
-  // Store reel context for follow-up DMs
-  const recipientId = privateRes.data?.recipient_id;
-  if (recipientId) {
-    await setReelContext({
-      platform: "instagram",
-      senderId: recipientId,
-      commentId: commentId,
-      reelCode: reelCode ?? "",
-      productIds: products.map((p) => p.id),
+  if (recipientId !== event.senderId) {
+    console.log("ℹ️ Comment author ID differs from messaging ID; linking lead to the messaging ID");
+    await upsertLead(PLATFORM, recipientId, {
+      username: event.commentUsername,
+      entryPoint: "comment_reel",
+      sourceReelCode: reelCode || undefined,
+      lastUserMessageAt: new Date(),
     });
   }
 
-  // Only send public reply if private succeeded
-  await replyToComment(commentId, 
-    "Sat Shri Akal Ji 🙏 Details sent to your DM. Please also check Message Requests."
-  );
+  await setReelContext({
+    platform: PLATFORM,
+    senderId: recipientId,
+    commentId,
+    reelCode,
+    productIds: products.map((p) => p.id),
+  });
+  await recordInterests(recipientId, reelCode, products, "comment_reply");
+  if (askContact) await startContactCapture(PLATFORM, recipientId);
+  if (products.some((p) => productPrice(p) == null)) await setNeedsHuman(recipientId);
 
-  // Save conversation
-  await saveConversation({
-    platform: "instagram_comment",
-    sender_id: event.senderId,
-    post_link: postLink,
-    human_message: event.text,
-    ai_response: `[Comment reply sent] [DM: ${dmMessage}]`,
-    status: "ai_answered",
-    latency: 0,
-    message_id: privateRes.data?.message_id,
+  const publicRes = await replyToComment(commentId, R.publicCommentReply);
+  if (publicRes.error) console.error(`⚠️ Public comment reply failed (code ${publicRes.error.code}): ${publicRes.error.message}`);
+
+  await save("ai_answered", {
+    postLink,
+    aiResponse: `[Comment reply sent] [DM: ${dmMessage}]`,
+    messageId: privateRes.data?.message_id,
   });
 }
 
-/**
- * Handle DM events
- */
-async function handleDM(event: NormalisedEvent): Promise<void> {
-  // Upsert lead on first contact
-  await upsertLead("instagram", event.senderId, {
-    entryPoint: "dm",
-    lastUserMessageAt: new Date(),
-  });
+// ─────────────────────────────────────────────────────────────────────────────
+// DMs
+// ─────────────────────────────────────────────────────────────────────────────
 
-  // Check for control keywords (DELETE/STOP)
-  const { isDelete, isStop } = processControlKeywords(event.text);
+/**
+ * Product link for a shared post/reel. Meta sends a CDN URL plus, for reels, the media ID;
+ * the shop's own media resolves to its permalink through the Graph API.
+ */
+async function resolveSharedLink(event: NormalisedEvent): Promise<string | null> {
+  for (const att of event.attachments) {
+    const fromUrl = att.url ? extractLinkFromMessage(att.url) : undefined;
+    if (fromUrl) return fromUrl;
+    const mediaId = (att.payload?.reel_video_id ?? att.payload?.ig_post_media_id ?? att.payload?.id) as string | undefined;
+    if (mediaId) {
+      const permalink = await resolveMediaPermalink(String(mediaId));
+      if (permalink) return permalink;
+    }
+  }
+  console.log(`ℹ️ Shared ${event.attachments.map((a) => a.type).join(",") || "item"} could not be resolved to a link (payload keys: ${event.attachments.flatMap((a) => Object.keys(a.payload ?? {})).join(",") || "none"})`);
+  return null;
+}
+
+async function handleDM(event: NormalisedEvent): Promise<void> {
+  const senderId = event.senderId;
+  const text = event.text ?? "";
+  await upsertLead(PLATFORM, senderId, { entryPoint: entryPointFor(event.kind), lastUserMessageAt: new Date() });
+
+  // 1. An ice-breaker tap that arrived as a message
+  const tapPayload = await matchIceBreakerText(text);
+  if (tapPayload) {
+    await handlePostback({ ...event, kind: "postback", postbackPayload: tapPayload, postbackTitle: text });
+    return;
+  }
+
+  // 2. DELETE / STOP
+  const { isDelete, isStop } = processControlKeywords(text);
   if (isDelete) {
-    const reply = await executeDelete(event.senderId, "instagram");
-    await sendDM(event.senderId, reply);
+    const reply = await executeDelete(senderId, PLATFORM);
+    await sendBotDM(senderId, reply); // not logged: the customer's data was just deleted
     return;
   }
   if (isStop) {
-    const reply = await executeStop(event.senderId, "instagram");
-    await sendDM(event.senderId, reply);
+    await replyAndLog(event, await executeStop(senderId, PLATFORM), { context: "stop" });
     return;
   }
 
-  let link = extractLinkFromMessage(event.text);
-  
-  // Check for attached link
-  if (!link) {
-    // Would need to check event attachments for links
+  // 3. A phone number anywhere in the message ("Rahul 98765 43210")
+  const phone = await capturePhone(PLATFORM, senderId, text);
+  if (phone.handled && phone.reply) {
+    await replyAndLog(event, phone.reply, { status: "human_needed", context: "lead_capture" });
+    return;
   }
 
-  // Check reel context if no link
-  if (!link && (event.kind === "dm_text" || event.kind === "dm_story_reply")) {
-    const context = await getReelContext(event.senderId);
-    if (context?.reelCode) {
-      link = `https://www.instagram.com/reel/${context.reelCode}/`;
+  // 4. Product pick: "2", "dusra", "all", "more"
+  const selection = parseProductSelection(text);
+  if (selection && (event.kind === "dm_text" || event.kind === "dm_quick_reply")) {
+    await handleProductSelection(event, selection);
+    return;
+  }
+
+  // 5. Reply to "May I know your name?" / "no"
+  const capture = await handleCaptureStage(PLATFORM, senderId, text);
+  if (capture.handled && capture.reply) {
+    await replyAndLog(event, capture.reply, { context: "lead_capture" });
+    return;
+  }
+
+  // 6. Things the bot can't read, and story mentions
+  if (event.kind === "dm_attachment") {
+    await handleAttachment(event);
+    return;
+  }
+  if (event.kind === "dm_story_mention" && !text) {
+    await replyAndLog(event, R.storyMention, { context: "story_mention" });
+    return;
+  }
+
+  // 7. A reel link (typed or shared) → its products from the database
+  const link = event.resolvedLink ?? extractLinkFromMessage(text) ?? null;
+  if (event.kind === "dm_share" && !link) {
+    await replyAndLog(event, R.shareNotFound, { context: "share" });
+    return;
+  }
+  if (link) {
+    await answerForLink(event, link);
+    return;
+  }
+
+  // 8. A product question about the reel they commented on / asked about before
+  const intents = detectAllIntents(text);
+  const isProductQuestion = PRODUCT_INTENTS.some((i) => intents.has(i));
+  if (isProductQuestion) {
+    const context = await getReelContext(senderId);
+    if (context?.productIds?.length) {
+      await answerFromContext(event, context.productIds, context.reelCode);
+      return;
     }
   }
 
-  // Check if this is a product selection (number, "all", "more")
-  const selection = parseProductSelection(event.text);
-  if (selection && event.kind === "dm_text") {
-    await handleProductSelection(event.senderId, selection, event.text);
+  // 9. Everything else: fixed replies, then Claude for shop questions
+  await answerWithAgent(event);
+}
+
+async function handleAttachment(event: NormalisedEvent): Promise<void> {
+  // Repeated photos/voice notes: someone should look
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const { data: earlier } = await supabaseAdmin
+    .from("conversations")
+    .select("id")
+    .eq("sender_id", event.senderId)
+    .eq("platform", "instagram_dm")
+    .eq("context", "attachment")
+    .gte("created_at", cutoff)
+    .limit(1);
+  const repeated = (earlier?.length ?? 0) > 0;
+  if (repeated) await setNeedsHuman(event.senderId);
+  await replyAndLog(event, R.attachment, { context: "attachment", status: repeated ? "human_needed" : "ai_answered" });
+}
+
+async function loadReplyFlags(): Promise<{ showWeight: boolean; showMaking: boolean }> {
+  const [showWeight, showMaking] = await Promise.all([
+    getConfigBool("reply_show_weight", true),
+    getConfigBool("reply_show_making", false),
+  ]);
+  return { showWeight, showMaking };
+}
+
+/** Customer sent a reel link: show its products and remember the reel for follow-ups. */
+async function answerForLink(event: NormalisedEvent, link: string): Promise<void> {
+  const products = await getProductsForLink(link);
+  if (!products.length) {
+    await setNeedsHuman(event.senderId);
+    await replyAndLog(event, R.productNotFound, { status: "human_needed", postLink: link });
     return;
   }
 
-  // Handle name capture (stage: asked_name)
-  const nameResult = await handleNameCapture(event.senderId, event.text);
-  if (nameResult.handled) {
-    if (nameResult.reply) await sendDM(event.senderId, nameResult.reply);
+  const reelCode = extractReelCode(link) ?? "";
+  const { showWeight, showMaking } = await loadReplyFlags();
+  const reply =
+    products.length === 1
+      ? `Sat Shri Akal Ji 🙏\n${buildProductDetailReply(products[0], showWeight, showMaking)}`
+      : `Sat Shri Akal Ji 🙏 Here are the designs on this reel:\n\n${buildCompactList(products, 1, showWeight, showMaking)}\n\nReply a number for full details.`;
+
+  await setReelContext({ platform: PLATFORM, senderId: event.senderId, reelCode, productIds: products.map((p) => p.id) });
+  await recordInterests(event.senderId, reelCode, products, "dm_link");
+  if (products.some((p) => productPrice(p) == null)) await setNeedsHuman(event.senderId);
+  if (await replyAndLog(event, reply, { postLink: link })) await maybeAskForContact(event.senderId);
+}
+
+/** Price/weight/purity question with no link: answer for the reel already in context. */
+async function answerFromContext(event: NormalisedEvent, productIds: string[], reelCode: string): Promise<void> {
+  const { data: products } = await supabaseAdmin
+    .from("products")
+    .select("*")
+    .in("id", productIds)
+    .eq("is_available", true)
+    .order("display_order", { ascending: true });
+
+  if (!products?.length) {
+    await replyAndLog(event, R.noReelContext);
     return;
   }
 
-  // Handle phone capture (stage: asked_phone)
-  const phoneResult = await handlePhoneCapture(event.senderId, event.text);
-  if (phoneResult.handled) {
-    if (phoneResult.reply) await sendDM(event.senderId, phoneResult.reply);
-    return;
-  }
+  const { showWeight, showMaking } = await loadReplyFlags();
+  const reply =
+    products.length === 1
+      ? `Sat Shri Akal Ji 🙏\n${buildProductDetailReply(products[0], showWeight, showMaking)}`
+      : `Sat Shri Akal Ji 🙏\n${buildCompactList(products, 1, showWeight, showMaking)}\n\nReply a number for full details.`;
+  await replyAndLog(event, reply, { postLink: reelCode ? `https://www.instagram.com/reel/${reelCode}/` : null });
+}
 
-  // Redact phone from message before saving/sending to Claude
+async function answerWithAgent(event: NormalisedEvent): Promise<void> {
+  const senderId = event.senderId;
   const redactedText = redactPhone(event.text);
-
-  // Get conversation history for context
-  const history = await getConversationHistory(event.senderId, "instagram_dm", 6);
-  const historyText = formatHistoryForClaude(history);
-
-  // Detect language for mirroring
+  const history = formatHistoryForClaude(await getConversationHistory(senderId, "instagram_dm", 6));
   const { language, script, locale } = detectLanguage(event.text);
-  const languagePrompt = getLanguagePrompt(language, script);
 
-  // Run agent with language context and history
   const { reply, followUp, needsHuman, latencyMs } = await runJewelleryAgent({
-    userMessage: redactedText || (event.kind === "dm_attachment" ? "attachment" : ""),
-    instagramPostLink: link ?? undefined,
-    senderName: event.senderId,
+    userMessage: redactedText,
+    senderName: senderId,
     platform: "instagram_dm",
-    messageType: event.kind === "dm_story_reply" ? "story_reply" : 
-                 event.kind === "dm_share" ? "reel" : "text",
-    attachedLink: link ?? undefined,
-    conversationHistory: historyText,
-    languagePrompt,
+    messageType: event.kind === "dm_story_reply" ? "story_reply" : "text",
+    conversationHistory: history,
+    languagePrompt: getLanguagePrompt(language, script),
     locale,
   });
 
-  // Save conversation (with redacted human message)
+  if (!reply.trim()) return;
+
+  const sent = await sendBotDM(senderId, reply, { disclose: true });
   await saveConversation({
     platform: "instagram_dm",
-    sender_id: event.senderId,
-    post_link: link ?? null,
-    human_message: redactedText || `[${event.kind}]`,
-    ai_response: reply,
-    status: needsHuman ? "human_needed" : "ai_answered",
-    latency: latencyMs,
-    context: event.kind,
-  });
-
-  // Send reply
-  if (reply.trim()) {
-    const dmRes = await sendDM(event.senderId, reply);
-    
-    if (dmRes.data?.message_id) {
-      await storeOutboundMessage({
-        message_id: dmRes.data.message_id,
-        platform: "instagram",
-        recipient_id: event.senderId,
-        kind: "bot",
-        created_at: new Date().toISOString(),
-      });
-    }
-
-    if (!needsHuman && followUp?.trim()) {
-      const intent = detectIntent(event.text);
-      if (intent !== "phone_number" && intent !== "negative" && intent !== "thanks") {
-        await new Promise((r) => setTimeout(r, 1500));
-        const followUpRes = await sendDM(event.senderId, followUp);
-        if (followUpRes.data?.message_id) {
-          await storeOutboundMessage({
-            message_id: followUpRes.data.message_id,
-            platform: "instagram",
-            recipient_id: event.senderId,
-            kind: "bot",
-            created_at: new Date().toISOString(),
-          });
-        }
-      }
-    }
-  }
-
-  // Escalate if needed (Option 1: no Meta handover)
-  if (needsHuman) {
-    await pauseBotForSender(event.senderId, "instagram", 12);
-  }
-}
-
-/**
- * Handle echo (our own message coming back)
- * Detect if it's actually a human reply
- */
-async function handleEcho(event: NormalisedEvent): Promise<void> {
-  // Echo events have kind "echo" and we need to check if the message_id matches our outbound
-  // The actual echo detection happens in the normaliser which marks kind="echo"
-  // Here we check if this echo is from a human (not our bot)
-  // This would need the echo message_id from the event
-  console.log("🔄 Echo event received");
-}
-
-/**
- * Handle postback (ice breaker)
- */
-async function handlePostback(event: NormalisedEvent): Promise<void> {
-  const payload = event.postbackPayload;
-  if (!payload) return;
-
-  let reply = "";
-  switch (payload) {
-    case "ICE_GOLD_RATE":
-      reply = await buildGoldRateReply();
-      break;
-    case "ICE_REEL_PRICE":
-      reply = "Send the reel link or comment 'price' under the reel for a design's price!";
-      break;
-    case "ICE_STORE_INFO":
-      reply = await buildStoreInfoReply();
-      break;
-    case "ICE_CALLBACK":
-      reply = "May I know your name, ji? 🙏";
-      break;
-    default:
-      reply = "Thanks for reaching out! Our team will assist you shortly.";
-  }
-
-  const dmRes = await sendDM(event.senderId, reply);
-  if (dmRes.data?.message_id) {
-    await storeOutboundMessage({
-      message_id: dmRes.data.message_id,
-      platform: "instagram",
-      recipient_id: event.senderId,
-      kind: "bot",
-      created_at: new Date().toISOString(),
-    });
-  }
-
-  await saveConversation({
-    platform: "instagram_dm",
-    sender_id: event.senderId,
+    sender_id: senderId,
     post_link: null,
-    human_message: `[Ice breaker: ${event.postbackTitle}]`,
-    ai_response: reply,
-    status: payload === "ICE_CALLBACK" ? "human_needed" : "ai_answered",
-    latency: 0,
-    context: "icebreaker",
+    human_message: redactedText || `[${event.kind}]`,
+    ai_response: sent.text,
+    status: !sent.ok ? "send_failed" : needsHuman ? "human_needed" : "ai_answered",
+    latency: latencyMs,
+    message_id: sent.messageId,
+    context: event.kind === "dm_story_reply" ? "story_reply" : "dm",
   });
+
+  if (!sent.ok) return;
+  if (needsHuman) {
+    // Escalation: staff take over; the bot stays quiet for this customer for 12 hours
+    await pauseBotForSender(senderId, PLATFORM, PAUSE_HOURS);
+    return;
+  }
+  if (followUp) await maybeAskForContact(senderId);
 }
 
-/**
- * Handle lead capture (name/phone)
- */
-async function handleLeadCapture(senderId: string, text: string): Promise<{ handled: boolean }> {
-  // Check if we have a lead for this sender
-  const { data: lead } = await supabaseAdmin
-    .from("leads")
-    .select("*")
-    .eq("platform", "instagram")
-    .eq("platform_user_id", senderId)
-    .maybeSingle();
-
-  if (!lead) return { handled: false };
-
-  // If already complete or declined
-  if (lead.capture_stage === "complete" || lead.capture_stage === "declined") {
-    return { handled: false };
-  }
-
-  const lower = text.toLowerCase().trim();
-
-  // Handle name capture
-  if (lead.capture_stage === "asked_name") {
-    // Check if it looks like a name (2-40 chars, letters/spaces, not a question/intent)
-    if (text.length >= 2 && text.length <= 40 && 
-        /^[\p{L}\s]+$/u.test(text) && 
-        !lower.includes("?") &&
-        !["price", "weight", "purity", "details"].some(w => lower.includes(w))) {
-      
-      await supabaseAdmin
-        .from("leads")
-        .update({
-          name: text.trim(),
-          capture_stage: "asked_phone",
-          last_ask_at: new Date().toISOString(),
-        })
-        .eq("id", lead.id);
-
-      await sendDM(senderId, "And your mobile number so our team can call you? We use it only for this enquiry. 🙏");
-      return { handled: true };
-    }
-    // If not a name, re-ask once more later
-    return { handled: false };
-  }
-
-  // Handle phone capture
-  if (lead.capture_stage === "asked_phone") {
-    // Extract phone from anywhere in message
-    const phoneMatch = extractPhone(text);
-    if (phoneMatch) {
-      await supabaseAdmin
-        .from("leads")
-        .update({
-          phone_e164: phoneMatch.e164,
-          phone_raw: phoneMatch.raw,
-          phone_consent_at: new Date().toISOString(),
-          phone_consent_version: "v1",
-          phone_source: "typed_in_chat",
-          capture_stage: "complete",
-          needs_human: true,
-          contact_status: "contact_requested",
-          last_user_message_at: new Date().toISOString(),
-        })
-        .eq("id", lead.id);
-
-      // Redact phone in conversation
-      await sendDM(senderId, `Thank you ${lead.name ?? "Ji"} 🙏 We have noted your number ending ${phoneMatch.e164.slice(-4)}. Our team will call you. Reply DELETE any time to remove your details.`);
-      return { handled: true };
-    }
-
-    // Check for refusal
-    if (["no", "nahi", "nah", "later", "बाद में", "नहीं"].some(w => lower.includes(w))) {
-      await supabaseAdmin
-        .from("leads")
-        .update({
-          capture_stage: "declined",
-          last_ask_at: new Date().toISOString(),
-        })
-        .eq("id", lead.id);
-
-      await sendDM(senderId, "No problem! Feel free to share whenever you're ready. 🙏");
-      return { handled: true };
-    }
-  }
-
-  return { handled: false };
-}
-
-function extractPhone(text: string): { e164: string; raw: string } | null {
-  // Indian mobile: +91/91/0 + 10 digits starting 6-9
-  const indianMatch = text.match(/(\+91|91|0)?\s*([6-9]\d{9})/);
-  if (indianMatch) {
-    const digits = indianMatch[2];
-    return { e164: `+91${digits}`, raw: indianMatch[0] };
-  }
-  // International: + + country code + 8-15 digits
-  const intlMatch = text.match(/\+(\d{8,15})/);
-  if (intlMatch) {
-    return { e164: `+${intlMatch[1]}`, raw: intlMatch[0] };
-  }
-  return null;
-}
-
-/**
- * Parse product selection from text
- */
-function parseProductSelection(text: string): { type: "number" | "all" | "more"; value?: number } | null {
-  const lower = text.toLowerCase().trim();
-  
-  if (["all", "sab", "saare"].includes(lower)) return { type: "all" };
-  if (["more", "hor", "aur"].includes(lower)) return { type: "more" };
-  
-  const ordinalMatch = lower.match(/\b(\d+)(?:st|nd|rd|th)?\b/);
-  if (ordinalMatch) return { type: "number", value: parseInt(ordinalMatch[1]) - 1 };
-  
-  const hindiOrdinals: Record<string, number> = {
-    "pehla": 0, "first": 0,
-    "dusra": 1, "second": 1,
-    "teesra": 2, "third": 2,
-    "chautha": 3, "fourth": 3,
-    "paanchwa": 4, "fifth": 4,
-  };
-  for (const [word, idx] of Object.entries(hindiOrdinals)) {
-    if (lower.includes(word)) return { type: "number", value: idx };
-  }
-  
-  return null;
-}
-
-/**
- * Handle product selection in DM
- */
-async function handleProductSelection(senderId: string, selection: any, text: string): Promise<void> {
+async function handleProductSelection(event: NormalisedEvent, selection: ProductSelection): Promise<void> {
+  const senderId = event.senderId;
   const context = await getReelContext(senderId);
   if (!context?.productIds?.length) {
-    await sendDM(senderId, "Please send the reel link or comment under a reel first.");
+    await replyAndLog(event, R.noReelContext);
     return;
   }
 
@@ -694,118 +717,139 @@ async function handleProductSelection(senderId: string, selection: any, text: st
     .order("display_order", { ascending: true });
 
   if (!products?.length) {
-    await sendDM(senderId, "Products not found. Please try again.");
+    await replyAndLog(event, R.noReelContext);
     return;
   }
 
-  const showWeight = await getConfigBool("reply_show_weight", true);
-  const showMaking = await getConfigBool("reply_show_making", true);
+  const { showWeight, showMaking } = await loadReplyFlags();
+  let reply: string;
 
-  let reply = "";
   if (selection.type === "all") {
     reply = buildCompactList(products, 1, showWeight, showMaking);
   } else if (selection.type === "more") {
     const page = (context.page ?? 0) + 1;
-    await setReelContext({ ...context, page });
     const start = page * 3;
     const pageProducts = products.slice(start, start + 3);
     if (!pageProducts.length) {
-      reply = "No more products. Reply 'all' to see everything.";
+      reply = "That's all the designs on this reel. Reply 'all' to see them together, or a number for details.";
     } else {
+      await setReelContext({ ...context, page });
       reply = buildCompactList(pageProducts, start + 1, showWeight, showMaking);
-      reply += "\n\nReply 'more' for more.";
+      if (start + 3 < products.length) reply += "\n\nReply 'more' for more.";
     }
-  } else if (selection.type === "number") {
+  } else {
     const idx = selection.value;
-    if (idx >= 0 && idx < products.length) {
-      reply = buildProductDetailReply(products[idx], showWeight, showMaking);
-      await setReelContext({ ...context, selectedProductId: products[idx].id });
-      
-      // Mark lead interest as selected
-      const { data: lead } = await supabaseAdmin
-        .from("leads")
-        .select("id")
-        .eq("platform", "instagram")
-        .eq("platform_user_id", senderId)
-        .maybeSingle();
-      
-      if (lead && context.reelCode) {
-        await markLeadInterestSelected(lead.id, context.reelCode, products[idx].id);
-      }
+    if (idx < 0 || idx >= products.length) {
+      reply = `Please reply with a number from 1 to ${products.length}, ji.`;
     } else {
-      reply = "Invalid selection. Please reply with a valid number.";
+      reply = buildProductDetailReply(products[idx], showWeight, showMaking);
+      const lead = await getLead(PLATFORM, senderId);
+      if (lead && context.reelCode) await markLeadInterestSelected(lead.id, context.reelCode, products[idx].id);
     }
   }
 
-  if (reply) {
-    const dmRes = await sendDM(senderId, reply);
-    if (dmRes.data?.message_id) {
-      await storeOutboundMessage({
-        message_id: dmRes.data.message_id,
-        platform: "instagram",
-        recipient_id: senderId,
-        kind: "bot",
-        created_at: new Date().toISOString(),
-      });
-    }
-
-    await saveConversation({
-      platform: "instagram_dm",
-      sender_id: senderId,
-      post_link: null,
-      human_message: text,
-      ai_response: reply,
-      status: "ai_answered",
-      latency: 0,
-    });
+  if (await replyAndLog(event, reply, { postLink: context.reelCode ? `https://www.instagram.com/reel/${context.reelCode}/` : null })) {
+    if (selection.type === "number") await maybeAskForContact(senderId);
   }
 }
 
-/**
- * Extract reel code from Instagram URL
- */
-function extractReelCode(url: string): string | null {
-  const match = url.match(/\/(?:reel|p|tv)\/([^/?]+)/);
-  return match?.[1] ?? null;
+// ─────────────────────────────────────────────────────────────────────────────
+// Ice breakers (deterministic, no Claude)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function handlePostback(event: NormalisedEvent): Promise<void> {
+  const payload = event.postbackPayload;
+  if (!payload) return;
+
+  if (!(await acquireTapLock(event.senderId, payload))) {
+    console.log(`⏭️ Ice breaker ${payload} already answered for this tap`);
+    return;
+  }
+
+  await upsertLead(PLATFORM, event.senderId, { entryPoint: `ice_breaker:${payload}`, lastUserMessageAt: new Date() });
+
+  let reply: string;
+  let status = "ai_answered";
+  switch (payload) {
+    case "ICE_GOLD_RATE":
+      reply = await buildGoldRateReply();
+      break;
+    case "ICE_REEL_PRICE":
+      reply = R.reelPrice;
+      break;
+    case "ICE_STORE_INFO":
+      reply = await buildStoreInfoReply();
+      break;
+    case "ICE_CALLBACK": {
+      // The customer asked for a call: ask again even after an earlier "no"
+      const question = await startContactCapture(PLATFORM, event.senderId, { force: true, needsHuman: true });
+      reply = question ? `Sure ji 🙏 ${question}` : R.callbackKnown;
+      if (!question) await setNeedsHuman(event.senderId);
+      status = "human_needed";
+      break;
+    }
+    default:
+      reply = R.unknownPostback;
+  }
+
+  const sent = await sendBotDM(event.senderId, reply, { disclose: true });
+  await saveConversation({
+    platform: "instagram_dm",
+    sender_id: event.senderId,
+    post_link: null,
+    human_message: `[Ice breaker: ${event.postbackTitle ?? payload}]`,
+    ai_response: sent.text,
+    status: sent.ok ? status : "send_failed",
+    latency: 0,
+    message_id: sent.messageId,
+    context: "icebreaker",
+  });
 }
 
-/**
- * Check if product exists for link
- */
-async function checkProductExists(postLink: string): Promise<boolean> {
-  const variants = [postLink, postLink.replace("www.", ""), postLink.replace("instagram.com", "www.instagram.com")];
-  const { data } = await supabaseAdmin
-    .from("products")
-    .select("id")
-    .in("instagram_link", variants)
-    .eq("is_available", true)
+// ─────────────────────────────────────────────────────────────────────────────
+// Echoes: notice when staff reply from the Instagram app
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Meta's Page Inbox app: messages it sends were typed by a person in Meta Business Suite. */
+const PAGE_INBOX_APP_ID = "263902037430900";
+
+async function handleEcho(event: NormalisedEvent): Promise<void> {
+  if (!event.messageId) return;
+  if (!(await getConfigBool("pause_on_staff_reply", true))) return;
+
+  // Sent by an app (this bot, or an automation such as an instant reply), not typed by a person
+  if (event.echoAppId && event.echoAppId !== PAGE_INBOX_APP_ID) return;
+
+  // The bot records each message ID right after Meta accepts it; the echo can arrive a moment
+  // earlier, so give that write time to land before deciding who sent it.
+  await sleep(4000);
+
+  const { data: ours, error } = await supabaseAdmin
+    .from("outbound_messages")
+    .select("message_id")
+    .eq("message_id", event.messageId)
     .limit(1);
-  return (data?.length ?? 0) > 0;
-}
+  if (error) {
+    console.error("Echo lookup failed:", error.message);
+    return;
+  }
+  if (ours?.length) return; // sent by the bot or the dashboard
 
-/**
- * Get all products for a reel link
- */
-async function getProductsByLink(postLink: string): Promise<any[]> {
-  const reelCode = extractReelCode(postLink);
-  if (!reelCode) return [];
-
-  let { data } = await supabaseAdmin
-    .from("products")
-    .select("*")
-    .eq("reel_code", reelCode)
-    .eq("is_available", true)
-    .order("display_order", { ascending: true });
-
-  if (!data?.length) {
-    const variants = [postLink, postLink.replace("www.", ""), postLink.replace("instagram.com", "www.instagram.com")];
-    ({ data } = await supabaseAdmin
-      .from("products")
-      .select("*")
-      .in("instagram_link", variants)
-      .eq("is_available", true)
-      .order("display_order", { ascending: true }));
+  // Safety net in case Meta's echo ID ever differs from the send response's ID:
+  // an echo right after a bot message to this customer is assumed to be that message.
+  const recent = new Date(Date.now() - 30_000).toISOString();
+  const { data: recentBot } = await supabaseAdmin
+    .from("outbound_messages")
+    .select("message_id")
+    .eq("recipient_id", event.senderId)
+    .in("kind", ["bot", "private_reply", "human"])
+    .gte("created_at", recent)
+    .limit(1);
+  if (recentBot?.length) {
+    console.log("ℹ️ Echo not matched by ID but follows a bot message — treating as the bot's own");
+    return;
   }
 
-  return data ?? [];
+  console.log(`👤 Staff replied from the Instagram app — pausing the bot ${PAUSE_HOURS}h for this customer`);
+  await pauseBotForSender(event.senderId, PLATFORM, PAUSE_HOURS);
 }

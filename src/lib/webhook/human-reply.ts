@@ -1,6 +1,6 @@
 // src/lib/webhook/human-reply.ts
 import { supabaseAdmin } from "@/lib/supabase";
-import { sendDM, checkTokenHealth } from "./graph-client";
+import { checkTokenHealth } from "./graph-client";
 import { saveConversation } from "./conversation-helpers";
 import { storeOutboundMessage, pauseBotForSender } from "./outbound-messages";
 
@@ -74,8 +74,11 @@ export async function sendHumanReply(
     const data = await res.json();
 
     if (!res.ok) {
-      console.error("Human reply send failed:", data);
-      return { success: false, error: data.error };
+      console.error(`Human reply send failed (code ${data.error?.code}): ${data.error?.message}`);
+      const message = tag
+        ? "Instagram refused this reply. More than 24 hours have passed since the customer's last message, and replies after that need Meta's Human Agent permission for this app."
+        : data.error?.message ?? "Instagram refused the message";
+      return { success: false, error: { ...data.error, message } };
     }
 
     const messageId = data.message_id;
@@ -89,19 +92,26 @@ export async function sendHumanReply(
       created_at: new Date().toISOString(),
     });
 
-    // Update conversation with human reply
-    await supabaseAdmin
+    // Mark the customer's latest waiting message as answered
+    const { data: latest } = await supabaseAdmin
       .from("conversations")
-      .update({
-        status: "human_replied",
-        human_reply: replyText,
-        handled_by: staffUserId,
-        updated_at: new Date().toISOString(),
-      })
+      .select("id")
       .eq("sender_id", senderId)
-      .eq("platform", "instagram_dm")
+      .in("status", ["human_needed", "stored_bot_paused"])
       .order("created_at", { ascending: false })
       .limit(1);
+    if (latest?.length) {
+      const { error: updateError } = await supabaseAdmin
+        .from("conversations")
+        .update({
+          status: "human_replied",
+          human_reply: replyText,
+          handled_by: staffUserId,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", latest[0].id);
+      if (updateError) console.error("Mark conversation answered failed:", updateError.message);
+    }
 
     // Pause bot for this lead
     await pauseBotForSender(senderId, "instagram", 12);

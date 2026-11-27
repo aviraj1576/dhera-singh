@@ -1,27 +1,23 @@
 // src/app/api/health/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { requireStaff } from "@/lib/auth";
-import { supabaseAdmin } from "@/lib/supabase";
+import { checkTokenHealth } from "@/lib/webhook/graph-client";
 
+/**
+ * Staff-only health check. Returns booleans/status words only, never values.
+ * Also refreshes admin_config.token_status (valid on success; invalid is set by the Graph client on error 190).
+ */
 export async function GET(request: NextRequest) {
   const authResult = await requireStaff(request, ["admin", "agent"]);
   if (authResult instanceof NextResponse) return authResult;
 
-  // Check Meta token validity
-  let tokenStatus = "unknown";
+  let tokenStatus: "valid" | "invalid" | "error" = "error";
   try {
-    const res = await fetch(
-      `https://graph.facebook.com/v25.0/${process.env.INSTAGRAM_PAGE_ID}?fields=id&access_token=${process.env.INSTAGRAM_ACCESS_TOKEN}`
-    );
-    tokenStatus = res.ok ? "valid" : "invalid";
+    const { valid, error } = await checkTokenHealth();
+    tokenStatus = valid ? "valid" : error?.code === 190 ? "invalid" : "error";
   } catch {
     tokenStatus = "error";
   }
-
-  // Update admin_config
-  await supabaseAdmin
-    .from("admin_config")
-    .upsert({ key: "token_status", value: `"${tokenStatus}"`, updated_at: new Date().toISOString() });
 
   return NextResponse.json({
     status: "ok",
@@ -29,7 +25,7 @@ export async function GET(request: NextRequest) {
     services: {
       database: "connected",
       meta_token: tokenStatus,
-      anthropic: "configured",
+      anthropic: process.env.ANTHROPIC_API_KEY ? "configured" : "missing",
     },
   });
 }

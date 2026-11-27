@@ -66,28 +66,13 @@ export function detectLanguage(text: string): {
 }
 
 /**
- * Get system prompt for detected language
+ * One instruction line for the Claude prompt: mirror the customer's language and script.
+ * Script is detected reliably from the characters; for Roman letters the model judges whether
+ * it is English, Punjabi or Hindi from the words themselves.
  */
-export function getLanguagePrompt(language: string, script: string): string {
-  const base = `You are the customer service AI for Dhera Singh Jewellers, Punjab, India.`;
-
-  if (language === "punjabi") {
-    if (script === "gurmukhi") {
-      return `${base} Reply in Punjabi (Gurmukhi script) mixed with English. Maximum 2 short lines. ONLY answer about: shop location, hours, services, return policy, contact info. NEVER mention prices, weights, or purities — say "ਜੀ, ਸਾਡੀ ਟੀਮ ਤੁਹਾਨੂੰ ਸ਼ੀਘਰ ਹੀ ਸਹਾਇਤਾ ਕਰੇਗੀ 🙏"`;
-    }
-    return `${base} Reply in Punjabi (Roman script) mixed with English. Maximum 2 short lines. ONLY answer about: shop location, hours, services, return policy, contact info. NEVER mention prices, weights, or purities — say "Ji, sadi team tuhanu shighar hi sahayta karegi 🙏"`;
-  }
-
-  if (language === "hindi") {
-    if (script === "devanagari") {
-      return `${base} Reply in Hindi (Devanagari script) mixed with English. Maximum 2 short lines. ONLY answer about: shop location, hours, services, return policy, contact info. NEVER mention prices, weights, or purities — say "जी, हमारी टीम आपकी शीघ्र सहायता करेगी 🙏"`;
-    }
-    return `${base} Reply in Hindi (Roman script) mixed with English. Maximum 2 short lines. ONLY answer about: shop location, hours, services, return policy, contact info. NEVER mention prices, weights, or purities — say "Ji, hamari team aapki shighar sahayta karegi 🙏"`;
-  }
-
-  if (language === "mixed") {
-    return `${base} Reply in a mix of Punjabi, Hindi, and English matching the customer's language. Maximum 2 short lines. ONLY answer about: shop location, hours, services, return policy, contact info. NEVER mention prices, weights, or purities.`;
-  }
-
-  return `${base} Reply in warm Punjabi-English. Maximum 2 short lines. ONLY answer about: shop location, hours, services, return policy, contact info. NEVER mention prices, weights, or purities — say "Ji, our team will assist you shortly 🙏"`;
+export function getLanguagePrompt(_language: string, script: string): string {
+  if (script === "gurmukhi") return "The customer wrote in Punjabi using Gurmukhi script: reply in Punjabi in Gurmukhi script.";
+  if (script === "devanagari") return "The customer wrote in Hindi using Devanagari script: reply in Hindi in Devanagari script.";
+  if (script === "mixed") return "The customer mixed scripts: reply in the script they used most.";
+  return "The customer wrote in Roman letters: reply in the same language they used (English, or Punjabi/Hindi written in Roman letters), also in Roman letters.";
 }

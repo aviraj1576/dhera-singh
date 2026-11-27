@@ -1,4 +1,6 @@
 // src/lib/webhook/graph-client.ts
+import { supabaseAdmin } from "@/lib/supabase";
+
 export interface GraphError {
   code: number;
   subcode?: number;
@@ -18,6 +20,21 @@ const ACCESS_TOKEN = process.env.INSTAGRAM_ACCESS_TOKEN!;
 
 const MAX_RETRIES = 2;
 const RETRY_DELAY_MS = 500;
+
+/**
+ * Record whether Meta accepts our access token (admin_config.token_status). The dashboard shows a
+ * red banner while it is "invalid"; the health check sets it back to "valid".
+ */
+export async function setTokenStatus(status: "valid" | "invalid"): Promise<void> {
+  try {
+    const { error } = await supabaseAdmin
+      .from("admin_config")
+      .upsert({ key: "token_status", value: `"${status}"` }, { onConflict: "key" });
+    if (error) console.error("Could not store token_status:", error.message);
+  } catch (e) {
+    console.error("Could not store token_status:", e);
+  }
+}
 
 /**
  * Sleep utility
@@ -60,9 +77,10 @@ async function graphRequest<T>(
         return graphRequest<T>(endpoint, options, attempt + 1);
       }
 
-      // Don't retry these
-      if ([10, 100, 190, 551].includes(error.code)) {
-        return { error };
+      // 190 = token expired or revoked: every reply will fail until someone renews it
+      if (error.code === 190) {
+        console.error("❌ Meta access token rejected (190) — marking token_status=invalid");
+        await setTokenStatus("invalid");
       }
 
       return { error };
@@ -144,6 +162,7 @@ export async function getInstagramAccountId(): Promise<string | null> {
  */
 export async function checkTokenHealth(): Promise<{ valid: boolean; error?: GraphError }> {
   const res = await graphRequest<{ id: string }>(`/${PAGE_ID}?fields=id`);
+  if (res.data) await setTokenStatus("valid");
   return { valid: !!res.data, error: res.error };
 }
 

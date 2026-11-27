@@ -58,7 +58,7 @@ export async function GET(
       conversations: conversations ?? [],
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
+    const message = err instanceof Error ? err.message : (err as { message?: string })?.message ?? "Unknown error";
     console.error("Lead detail API error:", message);
     return NextResponse.json({ error: message }, { status: 500 });
   }
@@ -88,7 +88,7 @@ export async function PATCH(
       return NextResponse.json({ error: "No valid fields to update" }, { status: 400 });
     }
 
-    updates.updated_at = new Date().toISOString();
+    // (leads has no updated_at column; writing one made every edit fail)
 
     const { data, error } = await supabaseAdmin
       .from("leads")
@@ -104,7 +104,7 @@ export async function PATCH(
 
     return NextResponse.json({ success: true, lead: data });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
+    const message = err instanceof Error ? err.message : (err as { message?: string })?.message ?? "Unknown error";
     console.error("Lead update error:", message);
     return NextResponse.json({ error: message }, { status: 500 });
   }

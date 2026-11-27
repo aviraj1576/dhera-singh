@@ -35,6 +35,10 @@ export async function proxy(request: NextRequest) {
   const user = await verifySession(request.cookies.get(SESSION_COOKIE_NAME)?.value);
 
   if (!user) {
+    // API callers get a 401 they can act on, not an HTML redirect
+    if (pathname.startsWith("/api/")) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
     const loginUrl = new URL("/login", request.url);
     loginUrl.searchParams.set("redirect", pathname);
     loginUrl.searchParams.set("error", "session_expired");
