@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --no-warnings --test tests/text-rules.test.mts"
+    "test": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/text-rules.test.mts tests/whatsapp.test.mts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.106.0",

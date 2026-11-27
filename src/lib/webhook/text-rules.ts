@@ -128,6 +128,13 @@ function toE164(raw: string): string | null {
   return null;
 }
 
+/** One phone number as typed in a contact list ("98765 43210", "+91-98765-43210") → E.164, or null. */
+export function normalisePhone(raw: string): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || /[a-z]/i.test(trimmed)) return null;
+  return toE164(trimmed);
+}
+
 /**
  * Find a phone number anywhere in a message: Indian mobiles (optional +91 / 91 / 0, spaces or
  * hyphens allowed, 10 digits starting 6-9) and international numbers written with "+".

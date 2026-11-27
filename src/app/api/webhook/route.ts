@@ -5,6 +5,7 @@ import { verifyMetaSignature, isObserveMode } from "@/lib/webhook/signature";
 import { normaliseEntry, NormalisedEvent, shouldIgnoreEvent } from "@/lib/webhook/event-normaliser";
 import { checkAndMarkProcessed, cleanupOldProcessedEvents, checkRateLimit } from "@/lib/webhook/dedupe";
 import { processNormalisedEvent } from "@/lib/webhook/bot-logic";
+import { processWhatsAppWebhook } from "@/lib/whatsapp/webhook";
 
 // Rate limit constants
 const COMMENT_RATE_LIMIT = 8;
@@ -104,8 +105,8 @@ async function processWebhookBody(body: Record<string, unknown>): Promise<void> 
       }
     }
   }
-  // Handle WhatsApp events (placeholder)
+  // WhatsApp: campaign delivery statuses and customer replies (no chatbot replies yet)
   else if (body.object === "whatsapp_business_account") {
-    console.log("📱 WhatsApp event received (not implemented)");
+    await processWhatsAppWebhook(body);
   }
 }

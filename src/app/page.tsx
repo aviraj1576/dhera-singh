@@ -7,12 +7,14 @@ import { Sparkles, LogOut } from "lucide-react";
 import DashboardTab  from "@/components/DashboardTab";
 import AutomationTab from "@/components/AutomationTab";
 import UpdatePriceTab from "@/components/UpdatePriceTab";
-import TipsTab       from "@/components/TipsTab";
 import LeadsTab      from "@/components/LeadsTab";
 import StaffTab      from "@/components/StaffTab";
+import BroadcastTab  from "@/components/broadcast/BroadcastTab";
 
-const BASE_TABS = ["Dashboard", "Automation", "Update price", "Leads", "tips"] as const;
-type Tab = (typeof BASE_TABS)[number] | "Staff";
+const BASE_TABS = ["Dashboard", "Automation", "Update price", "Leads"] as const;
+// Admin-only tabs: the APIs behind them are admin-only too
+const ADMIN_TABS = ["Broadcast", "Staff"] as const;
+type Tab = (typeof BASE_TABS)[number] | (typeof ADMIN_TABS)[number];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>("Dashboard");
@@ -23,7 +25,7 @@ export default function App() {
 
   useEffect(() => setMounted(true), []);
 
-  // Only used to show/hide the Staff tab; the API enforces admin-only itself.
+  // Only used to show/hide the admin tabs; the APIs enforce admin-only themselves.
   useEffect(() => {
     fetch("/api/me", { credentials: "include" })
       .then((res) => (res.ok ? res.json() : null))
@@ -33,7 +35,7 @@ export default function App() {
 
   if (!mounted) return null;
 
-  const tabs: readonly Tab[] = role === "admin" ? [...BASE_TABS, "Staff"] : BASE_TABS;
+  const tabs: readonly Tab[] = role === "admin" ? [...BASE_TABS, ...ADMIN_TABS] : BASE_TABS;
 
   async function handleSignOut() {
     setSigningOut(true);
@@ -124,7 +126,7 @@ export default function App() {
         {activeTab === "Automation"   && <AutomationTab />}
         {activeTab === "Update price" && <UpdatePriceTab />}
         {activeTab === "Leads"        && <LeadsTab />}
-        {activeTab === "tips"         && <TipsTab />}
+        {activeTab === "Broadcast" && role === "admin" && <BroadcastTab />}
         {activeTab === "Staff" && role === "admin" && <StaffTab />}
       </main>
 
